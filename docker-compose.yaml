@@ -1,22 +1,17 @@
-version: '3.8'
 
 services:
   vector_project:
-#    build: ./VectorProject
     build: .
     container_name: vector_project_container
     image: vector_project_image
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: Europe/Moscow
     volumes:
       - vector_project_logs:/app/logging
-
-    #    networks:
-#      - vector_db_default  # Сеть с БД
-    environment:
-      - TZ=Europe/Moscow
-
-#networks:
-#  vector_db_default:
-#    external: true
+      - ./creds.json:/app/creds.json:ro
+      - ./tokens.json:/app/tokens.json:ro
 
 volumes:
   vector_project_logs:
