@@ -10,6 +10,7 @@ from gspread.utils import rowcol_to_a1
 
 import gspread
 from account_names import normalize_account_name
+from APIGoogleSheet.header_shift import shift_date_columns
 import requests
 from gspread import Client, service_account
 
@@ -974,41 +975,8 @@ class GoogleSheet:
         logger.info("Проверка и добавление завершены")
 
     def shift_headers_count_list(self, today):
-        all_values = self.sheet.get_all_values()
-        all_formulas = self.sheet.get_all_values(value_render_option='FORMULA')
-        logger.info("Смещаем столбцы листа - Количество заказов")
-        # Преобразование в DataFrame
-        df_values = pd.DataFrame(all_values[1:], columns=all_values[0])
-        df_formulas = pd.DataFrame(all_formulas[1:], columns=all_values[0])
-
-        # Сохраняем формулы из столбцов, которые не попадают в диапазон смещения
-        formulas_to_preserve = df_formulas.iloc[:, 33:].values
-
-        # Смещение заголовков и содержимого столбцов
-        header_values = df_values.columns[3:33].tolist()  # Индексы столбцов
-        shifted_header_values = header_values[:29]
-        shifted_header_values.insert(0, today)
-
-        # Обновление заголовков
-        df_values.columns = df_values.columns[:3].tolist() + shifted_header_values + df_values.columns[33:].tolist()
-        df_formulas.columns = df_values.columns  # Обновляем заголовки в формулах
-        # Смещение содержимого столбцов
-        df_values.iloc[:, 4:33] = df_values.iloc[:, 3:32].values
-        df_values.iloc[:, 3] = ""  # Очистка первого столбца
-
-        # Восстанавливаем формулы в столбцах, которые не попадают в диапазон смещения
-        df_formulas.iloc[:, 4:33] = df_formulas.iloc[:, 3:32].values
-        df_formulas.iloc[:, 3] = ""  # Очистка первого столбца
-        df_formulas.iloc[:, 33:] = formulas_to_preserve
-
-        # Преобразование обратно в список списков
-        updated_values = [df_values.columns.tolist()] + df_values.values.tolist()
-        updated_formulas = [df_formulas.columns.tolist()] + df_formulas.values.tolist()
-
-        # Обновление таблицы одним запросом
-        self.sheet.update('A1', updated_values, value_input_option='USER_ENTERED')
-        self.sheet.update('A1', updated_formulas, value_input_option='USER_ENTERED')
-        """Значения заголовков и содержимого смещены влево в рамках индексов от 'AG' до 'AM'."""
+        """Shift only this date window, preserving headers and formulas elsewhere."""
+        return shift_date_columns(self.sheet, 4, 33, today, "right")
 
     def shift_orders_header(self, today):
         all_values = self.sheet.get_all_values()
@@ -1611,90 +1579,12 @@ class GoogleSheetServiceRevenue:
         logger.info("Значения обновлены в таблице.")
 
     def shift_revenue_columns_to_the_left(self, last_day):
-        """
-        Сдвигает содержимое столбцов с выручкой влево и добавляет новый день.
-        Функция задумана отрабатывать раз в день.
-        Должна отрабатывать по условию если заголовок это вчерашний день
-        """
-        all_values = self.sheet.get_all_values()
-        all_formulas = self.sheet.get_all_values(value_render_option='FORMULA')
-
-        # Преобразование в DataFrame
-        df_values = pd.DataFrame(all_values[1:], columns=all_values[0])
-        df_formulas = pd.DataFrame(all_formulas[1:], columns=all_values[0])
-
-        # Сохраняем формулы из столбцов, которые не попадают в диапазон смещения
-        formulas_to_preserve = df_formulas.iloc[:, 61:].values
-        # Смещение заголовков и содержимого столбцов
-        header_values = df_values.columns[53:61].tolist()  # Индексы столбцов
-
-        shifted_header_values = header_values[1:]
-        shifted_header_values.append(last_day)
-        # Обновление заголовков
-        df_values.columns = df_values.columns[:53].tolist() + shifted_header_values + df_values.columns[61:].tolist()
-
-        df_formulas.columns = df_values.columns  # Обновляем заголовки в формулах
-
-        # Смещение содержимого столбцов
-        df_values.iloc[:, 53:60] = df_values.iloc[:, 54:61].values
-
-        # Восстанавливаем формулы в столбцах, которые не попадают в диапазон смещения
-        df_formulas.iloc[:, 53:60] = df_formulas.iloc[:, 54:61].values
-        df_formulas.iloc[:, 60] = ""  # Очистка последнего столбца
-        df_formulas.iloc[:, 61:] = formulas_to_preserve
-
-        # Преобразование обратно в список списков
-        updated_values = [df_values.columns.tolist()] + df_values.values.tolist()
-        updated_formulas = [df_formulas.columns.tolist()] + df_formulas.values.tolist()
-
-        # Обновление таблицы одним запросом
-        self.sheet.update('A1', updated_values, value_input_option='USER_ENTERED')
-        self.sheet.update('A1', updated_formulas, value_input_option='USER_ENTERED')
+        """Shift only this date window, preserving headers and formulas elsewhere."""
+        return shift_date_columns(self.sheet, 54, 61, last_day, "left")
 
     def shift_week_revenue_columns_to_the_left(self, last_week):
-        """
-        Сдвигает содержимое столбцов с выручкой влево и добавляет новый день.
-        Функция задумана отрабатывать раз в день.
-        """
-
-        all_values = self.sheet.get_all_values()
-        all_formulas = self.sheet.get_all_values(value_render_option='FORMULA')
-
-        # Преобразование в DataFrame
-        df_values = pd.DataFrame(all_values[1:], columns=all_values[0])
-        df_formulas = pd.DataFrame(all_formulas[1:], columns=all_values[0])
-
-        # Сохраняем формулы из столбцов, которые не попадают в диапазон смещения
-        formulas_to_preserve = df_formulas.iloc[:, 65:].values
-
-        # Смещение заголовков и содержимого столбцов
-
-        header_values = df_values.columns[61:65].tolist()  # Индексы столбцов
-        shifted_header_values = header_values[1:]
-        shifted_header_values.append(last_week)
-
-        # Обновление заголовков
-        df_values.columns = df_values.columns[:61].tolist() + shifted_header_values + df_values.columns[65:].tolist()
-
-        df_formulas.columns = df_values.columns  # Обновляем заголовки в формулах
-
-        # Смещение содержимого столбцов
-        df_values.iloc[:, 61:64] = df_values.iloc[:, 62:65].values
-
-        # Восстанавливаем формулы в столбцах, которые не попадают в диапазон смещения
-        df_formulas.iloc[:, 61:64] = df_formulas.iloc[:, 62:65].values
-        df_formulas.iloc[:, 64] = ""  # Очистка последнего столбца
-        df_formulas.iloc[:, 65:] = formulas_to_preserve
-
-        # Преобразование обратно в список списков
-        updated_values = [df_values.columns.tolist()] + df_values.values.tolist()
-        updated_formulas = [df_formulas.columns.tolist()] + df_formulas.values.tolist()
-
-        # # Обновление таблицы одним запросом
-        self.sheet.update('A1', updated_values, value_input_option='USER_ENTERED')
-        self.sheet.update('A1', updated_formulas, value_input_option='USER_ENTERED')
-
-        """Значения заголовков и содержимого смещены влево в рамках индексов от 'AP' до 'AR'."""
+        """Shift only this date window, preserving headers and formulas elsewhere."""
+        return shift_date_columns(self.sheet, 62, 65, last_week, "left")
 
     def add_week_revenue_by_article(self, week_revenue_data):
 
