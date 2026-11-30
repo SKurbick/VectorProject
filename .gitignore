@@ -42,3 +42,13 @@ create_exel_table_from_db.py
 create_exel_table_from_incoming_ba.py
 check_columns.py
 update_tokens.py
+
+# Local environment overrides (keep the shared template)
+.env.*
+!.env.example
+
+# Python bytecode and tool caches
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

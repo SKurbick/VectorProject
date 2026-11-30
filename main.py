@@ -15,6 +15,7 @@ from settings import settings
 from logger import app_logger as logger, log_job
 from service.gs_service import ServiceGoogleSheet
 from service.wms_stocks_google_sheet import WMSStocksGoogleSheetService
+from service.stocks_google_sheet import sync_service_stocks
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -33,9 +34,10 @@ def gs_service_new_good_table_connection(sheet, spreadsheet, creds_json):
     coalesce=True,
 )
 @log_job
-async def sync_wms_stocks_to_google_sheet():
-    """Актуализировать остатки WMS и резервы СЗ в Google Sheets."""
-    logger.info("Запуск: актуализация остатков WMS в Google Sheets")
+async def sync_service_stocks_to_google_sheet():
+    """Обновить оба источника остатков и четыре числовых поля MAIN."""
+    started = time.perf_counter()
+    logger.info("Запуск: актуализация старых/WMS остатков и расчёт MAIN")
     service = WMSStocksGoogleSheetService(
         wms_url=settings.WMS_BASE_URL,
         spreadsheet=settings.WMS_STOCKS_SPREADSHEET,
@@ -46,20 +48,21 @@ async def sync_wms_stocks_to_google_sheet():
         (settings.WMS_STOCKS_SPREADSHEET, settings.WMS_STOCKS_WORKSHEET),
         ("UNIT 2.0 (tested)", "WMS остатки"),
     ]
-    results = await service.sync_many(destinations)
-    for (spreadsheet, worksheet), result in zip(destinations, results):
-        logger.info(
-            "Остатки WMS актуализированы: таблица={!r}, лист={!r}; "
-            "зон={}, товаров={}, с резервами={}, обновлено={}, добавлено={}",
-            spreadsheet,
-            worksheet,
-            result.zones,
-            result.matrix_products,
-            result.reserved_products,
-            result.updated_products,
-            result.added_products,
-        )
-    logger.info("Завершение: актуализация остатков WMS в Google Sheets")
+    result = await sync_service_stocks(
+        wms_service=service,
+        legacy_collect=ServiceGoogleSheet.collect_stock_data,
+        spreadsheet=settings.SPREADSHEET,
+        main_worksheet=settings.SHEET,
+        credentials=settings.CREEDS_FILE_NAME,
+        wms_destinations=destinations,
+    )
+    logger.info(
+        "Остатки актуализированы за {:.1f} с: MAIN={} строк (WMS={}, старый склад={}), пропущено={}",
+        time.perf_counter() - started, result["updated_rows"], result["wms_rows"],
+        result["legacy_rows"], result["missing_rows"] + result["blank_rows"],
+    )
+    if result["missing_rows"]:
+        logger.warning("Не найдены источники для {} строк MAIN: прежние ячейки сохранены", result["missing_rows"])
 
 
 
@@ -134,19 +137,6 @@ async def get_actually_data_by_qty():
     logger.info("Завершение : актуализация остатков по регионам в таблице MAIN")
 
 
-@scheduler.scheduled_job(IntervalTrigger(minutes=15), coalesce=True)
-@log_job
-async def add_stock_data_in_gs():
-    logger.info("Запуск : актуализация СЕРВИСНЫХ остатков")
-    gs_service = gs_service_new_good_table_connection(
-        sheet="остатки старой версии",
-        spreadsheet=settings.SPREADSHEET,
-        creds_json=settings.CREEDS_FILE_NAME,
-    )
-    await gs_service.get_stock_data_on_api(add_missing=True)
-
-
-
 def job_error_listener(event):
     job = scheduler.get_job(event.job_id)
     if job:
@@ -183,4 +173,4 @@ if __name__ == "__main__":
     # asyncio.run(job_check_edits_columns_and_add_actually_data_to_table())
     # asyncio.run(job_check_new_nm_ids())
     # asyncio.run(get_actually_revenues_orders_and_net_profit_data())
-    # asyncio.run(add_stock_data_in_gs())
+    # asyncio.run(sync_service_stocks_to_google_sheet())

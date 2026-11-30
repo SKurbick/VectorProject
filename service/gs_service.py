@@ -1477,6 +1477,15 @@ class ServiceGoogleSheet:
 
 
     async def get_stock_data_on_api(self, warehouse_ids: list[int] | None = None, add_missing: bool = False):
+        return_data = await self.collect_stock_data(warehouse_ids)
+        if add_missing:
+            self.gs_connect.insert_wild_data_correct_preinsert(data_dict=return_data, corrected_to_int=False)
+        else:
+            self.gs_connect.insert_wild_data_correct(data_dict=return_data)
+
+    @staticmethod
+    async def collect_stock_data(warehouse_ids: list[int] | None = None):
+        """Получить старые остатки без записи в Google Sheets."""
         WAREHOUSE_FIELDS = {
             4: "Физ остаток Офис\n(сервис)",
             2: "Физ остаток Брак\n(сервис)",
@@ -1515,7 +1524,10 @@ class ServiceGoogleSheet:
         )
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url=url_reserve) as response:
+                response.raise_for_status()
                 reserve_response_json = await response.json()
+                if not isinstance(reserve_response_json, list):
+                    raise ValueError("API резервов вернул не список")
                 for res in reserve_response_json:
                     product_id = res['product_id']
                     if product_id not in return_data:
@@ -1528,9 +1540,12 @@ class ServiceGoogleSheet:
                         if reserve_type == "ФБС":
                             return_data[product_id]["Резерв ФБС\n(сервис)"] += current_reserve
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url=url_stock) as response:
+                response.raise_for_status()
                 stock_response_json = await response.json()
+                if not isinstance(stock_response_json, list):
+                    raise ValueError("API остатков вернул не список")
                 for res in stock_response_json:
                     product_id = res['product_id']
                     warehouse_id = res['warehouse_id']
@@ -1554,9 +1569,4 @@ class ServiceGoogleSheet:
                 return_data[product_id] = make_default_entry()
             return_data[product_id]["Резерв ФБС\n(сервис)"] += res['new_count']
             return_data[product_id]["Свободный остаток\n(сервис)"] -= res['new_count']
-        pprint(return_data)
-
-        if add_missing:
-            self.gs_connect.insert_wild_data_correct_preinsert(data_dict=return_data, corrected_to_int=False)
-        else:
-            self.gs_connect.insert_wild_data_correct(data_dict=return_data)
+        return return_data
