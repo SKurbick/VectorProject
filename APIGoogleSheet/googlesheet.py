@@ -217,7 +217,7 @@ class GoogleSheet:
             # Найдем точное название колонки, содержащей sheet_header
             wild_column_name = None
             for header in headers:
-                if sheet_header in header.lower():
+                if sheet_header.strip().casefold() == header.strip().casefold():
                     wild_column_name = header
                     break
 
@@ -263,7 +263,7 @@ class GoogleSheet:
             # Находим индекс колонки wild (ключевой)
             wild_col_idx = None
             for idx, header in enumerate(headers):
-                if sheet_header in header.lower():
+                if sheet_header.strip().casefold() == header.strip().casefold():
                     wild_col_idx = idx
                     break
 
@@ -378,7 +378,7 @@ class GoogleSheet:
             # Находим индекс колонки wild
             wild_col_idx = None
             for idx, header in enumerate(headers):
-                if sheet_header in header.lower():
+                if sheet_header.strip().casefold() == header.strip().casefold():
                     wild_col_idx = idx
                     print(wild_col_idx)
 
@@ -1205,7 +1205,7 @@ class GoogleSheetServiceRevenue:
             # Найдем точное название колонки, содержащей sheet_header
             wild_column_name = None
             for header in headers:
-                if sheet_header in header.lower():
+                if sheet_header.strip().casefold() == header.strip().casefold():
                     wild_column_name = header
                     break
 
@@ -1249,7 +1249,7 @@ class GoogleSheetServiceRevenue:
             # Находим индекс колонки wild (ключевой)
             wild_col_idx = None
             for idx, header in enumerate(headers):
-                if sheet_header in header.lower():
+                if sheet_header.strip().casefold() == header.strip().casefold():
                     wild_col_idx = idx
                     break
 
@@ -1364,7 +1364,7 @@ class GoogleSheetServiceRevenue:
             # Находим индекс колонки wild
             wild_col_idx = None
             for idx, header in enumerate(headers):
-                if sheet_header in header.lower():
+                if sheet_header.strip().casefold() == header.strip().casefold():
                     wild_col_idx = idx
                     print(wild_col_idx)
 
