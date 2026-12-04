@@ -67,7 +67,7 @@ class Setting:
     WMS_STOCKS_SPREADSHEET: str = os.getenv("WMS_STOCKS_SPREADSHEET")
     WMS_STOCKS_WORKSHEET: str = os.getenv("WMS_STOCKS_WORKSHEET")
     WMS_STOCKS_SYNC_INTERVAL_MINUTES: int = int(
-        os.getenv("WMS_STOCKS_SYNC_INTERVAL_MINUTES", "15")
+        os.getenv("WMS_STOCKS_SYNC_INTERVAL_MINUTES", "10")
     )
 
 class DBConfig:

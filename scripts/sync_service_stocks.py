@@ -2,7 +2,7 @@
 """Проверка/ручной запуск объединённой выгрузки остатков; по умолчанию без записи.
 
 Для теста укажите --spreadsheet с названием копии таблицы. Флаг --apply
-обновит в ней два исходных листа и заменит четыре формулы MAIN числами.
+обновит в ней исходные листы, сервисные и ФБС/региональные остатки MAIN.
 Другие назначения штатного scheduler ручной запуск не затрагивает.
 """
 
@@ -32,6 +32,7 @@ async def run(args):
     try:
         result = await sync_service_stocks(
             wms_service=wms, legacy_collect=ServiceGoogleSheet.collect_stock_data,
+            db_collect=ServiceGoogleSheet.collect_stocks_from_db,
             spreadsheet=target, main_worksheet=args.worksheet or settings.SHEET,
             credentials=settings.CREEDS_FILE_NAME,
             wms_destinations=[(target, "WMS остатки")], dry_run=not args.apply,

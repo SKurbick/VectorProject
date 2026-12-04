@@ -1,10 +1,10 @@
 import asyncio
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from service.stocks_google_sheet import (
-    LEGACY_HEADERS, MAIN_HEADERS, WMS_FIELDS, build_main_updates,
+    LEGACY_HEADERS, MAIN_HEADERS, WMS_FIELDS, build_main_updates, build_db_updates,
     merge_legacy_rows, publish_collected_stocks, sync_service_stocks,
 )
 
@@ -111,6 +111,8 @@ class FakeSheet:
             return self.selection
         if cell_range == "C2:C":
             return [[row[2]] for row in self.values[1:]]
+        if cell_range == "A2:A":
+            return [[str(row[0])] for row in self.values[1:]]
         if cell_range.startswith("A1:"):
             return self.values
         raise AssertionError(cell_range)
@@ -174,8 +176,129 @@ class PublicationTest(unittest.TestCase):
         publish_collected_stocks(**self.kwargs)
         self.assertEqual(self.main.writes[0]["data"][0]["values"], [[0, 0, 0, 0]])
 
+    def test_db_and_service_use_different_keys_in_one_raw_request(self):
+        self.main.values = [[*HEADERS, "ФБС", "Центральный", "ФБО"],
+                            [971955708, "ЛК", "wild1"], [123, "ЛК", "missing"]]
+        self.kwargs["db_data"] = {"971955708": {"ФБС": 45, "Центральный": "", "ФБО": 99},
+                                  "123": {"ФБС": 0}}
+        result = publish_collected_stocks(**self.kwargs)
+        self.assertEqual(len(self.main.writes), 1)
+        self.assertEqual(self.main.writes[0], {"value_input_option": "RAW", "data": [
+            {"range": "D2:G2", "values": [[35, 25, 3, 7]]},
+            {"range": "H2:H3", "values": [[45], [0]]},
+            {"range": "I2:I2", "values": [[""]]},
+        ]})
+        self.assertEqual(result["updated_rows"], 2)
+        self.assertEqual(result["db_rows"], 2)
+
+    def test_db_only_does_not_read_or_write_service_sources(self):
+        self.main.values[0] = [*HEADERS, "ФБС"]
+        self.kwargs.update(wms_snapshot=None, legacy_data=None, db_data={"123": {"ФБС": 45}})
+        result = publish_collected_stocks(**self.kwargs)
+        self.assertEqual(self.main.writes[0]["data"], [{"range": "H2:H2", "values": [[45]]}])
+        self.assertFalse(any(s.writes for s in (self.old, self.wms, self.extra)))
+        self.assertFalse(result["service_updated"])
+
+    def test_source_schema_error_keeps_service_columns_and_updates_db(self):
+        self.main.values[0] = [*HEADERS, "ФБС"]
+        self.extra.values[0] = ["bad schema"]
+        self.kwargs["db_data"] = {"123": {"ФБС": 45}}
+        result = publish_collected_stocks(**self.kwargs)
+        self.assertEqual(self.main.writes[0]["data"], [{"range": "H2:H2", "values": [[45]]}])
+        self.assertFalse(result["service_updated"])
+
+    def test_source_write_failure_keeps_service_main_and_updates_db(self):
+        self.main.values[0] = [*HEADERS, "ФБС"]
+        self.kwargs["db_data"] = {"123": {"ФБС": 45}}
+        self.old.on_update = lambda: (_ for _ in ()).throw(RuntimeError("source unavailable"))
+        result = publish_collected_stocks(**self.kwargs)
+        self.assertFalse(result["service_updated"])
+        self.assertEqual(self.main.writes[0]["data"], [{"range": "H2:H2", "values": [[45]]}])
+
+    def test_article_changed_before_write_cancels_both_blocks(self):
+        self.main.values[0] = [*HEADERS, "ФБС"]
+        self.kwargs["db_data"] = {"123": {"ФБС": 45}}
+        self.old.on_update = lambda: self.main.values[1].__setitem__(0, 456)
+        with self.assertRaisesRegex(ValueError, "запись MAIN отменена"):
+            publish_collected_stocks(**self.kwargs)
+        self.assertFalse(self.main.writes)
+
+    def test_combined_dry_run_writes_nothing(self):
+        self.main.values[0] = [*HEADERS, "ФБС"]
+        self.kwargs["db_data"] = {"123": {"ФБС": 45}}
+        result = publish_collected_stocks(**self.kwargs, dry_run=True)
+        self.assertEqual(result["db_rows"], 1)
+        self.assertFalse(any(s.writes for s in (self.main, self.old, self.wms, self.extra)))
+
+    def test_main_write_failure_is_not_swallowed_or_retried_per_block(self):
+        self.main.values[0] = [*HEADERS, "ФБС"]
+        self.kwargs["db_data"] = {"123": {"ФБС": 45}}
+        self.main.batch_update = Mock(side_effect=RuntimeError("write failed"))
+        with self.assertRaisesRegex(RuntimeError, "write failed"):
+            publish_collected_stocks(**self.kwargs)
+        self.main.batch_update.assert_called_once()
+
+    def test_service_main_columns_missing_still_allows_db(self):
+        self.main.values[0] = ["Артикул", "ЛК", "wild", "ФБС"]
+        self.kwargs["db_data"] = {"123": {"ФБС": 45}}
+        result = publish_collected_stocks(**self.kwargs)
+        self.assertFalse(result["service_updated"])
+        self.assertEqual(self.main.writes[0]["data"], [{"range": "D2:D2", "values": [[45]]}])
+
+
+class DBUpdatesTest(unittest.TestCase):
+    def test_missing_records_and_fields_leave_cells_outside_ranges(self):
+        updates, count = build_db_updates(["Артикул", "ФБС", "Центральный", "ФБО"],
+            [["123"], ["missing"], ["123"], [""]],
+            {"123": {"ФБС": 0, "Центральный": None, "ФБО": 55}})
+        self.assertEqual(updates, [
+            {"range": "B2:B2", "values": [[0]]}, {"range": "B4:B4", "values": [[0]]},
+            {"range": "C2:C2", "values": [[""]]}, {"range": "C4:C4", "values": [[""]]},
+        ])
+        self.assertEqual(count, 2)
+
 
 class CollectionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_combined_sources_collected_once(self):
+        wms = SimpleNamespace(collect=AsyncMock(return_value=([], {}, [])))
+        old = AsyncMock(return_value={})
+        db = AsyncMock(return_value={"123": {"ФБС": 45}})
+        with patch("service.stocks_google_sheet.publish_collected_stocks", return_value={}) as publish:
+            await sync_service_stocks(wms_service=wms, legacy_collect=old, db_collect=db)
+        wms.collect.assert_awaited_once()
+        old.assert_awaited_once()
+        db.assert_awaited_once()
+        publish.assert_called_once_with(wms_snapshot=([], {}, []), legacy_data={},
+                                       db_data={"123": {"ФБС": 45}})
+
+    async def test_failed_service_source_still_publishes_db(self):
+        for failed in ("wms", "old"):
+            with self.subTest(failed=failed):
+                wms = SimpleNamespace(collect=AsyncMock(return_value=([], {}, [])))
+                old = AsyncMock(return_value={})
+                db = AsyncMock(return_value={"123": {"ФБС": 45}})
+                (wms.collect if failed == "wms" else old).side_effect = RuntimeError("API unavailable")
+                with patch("service.stocks_google_sheet.publish_collected_stocks") as publish:
+                    await sync_service_stocks(wms_service=wms, legacy_collect=old, db_collect=db)
+                publish.assert_called_once_with(wms_snapshot=None, legacy_data=None,
+                                                db_data={"123": {"ФБС": 45}})
+
+    async def test_failed_db_still_publishes_service(self):
+        wms = SimpleNamespace(collect=AsyncMock(return_value=([], {}, [])))
+        old = AsyncMock(return_value={})
+        with patch("service.stocks_google_sheet.publish_collected_stocks") as publish:
+            await sync_service_stocks(wms_service=wms, legacy_collect=old,
+                                      db_collect=AsyncMock(side_effect=RuntimeError("DB unavailable")))
+        publish.assert_called_once_with(wms_snapshot=([], {}, []), legacy_data={}, db_data=None)
+
+    async def test_both_blocks_failed_never_publish(self):
+        wms = SimpleNamespace(collect=AsyncMock(side_effect=RuntimeError("WMS unavailable")))
+        with patch("service.stocks_google_sheet.publish_collected_stocks") as publish:
+            with self.assertRaisesRegex(RuntimeError, "ни сервисные остатки"):
+                await sync_service_stocks(wms_service=wms, legacy_collect=AsyncMock(return_value={}),
+                                          db_collect=AsyncMock(side_effect=RuntimeError("DB unavailable")))
+        publish.assert_not_called()
+
     async def test_sources_collected_once_before_publication(self):
         wms = SimpleNamespace(collect=AsyncMock(return_value=([], {}, [])))
         old = AsyncMock(return_value={})

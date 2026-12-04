@@ -162,31 +162,45 @@ def _trim_rows(rows):
     return rows
 
 
-def publish_collected_stocks(*, wms_snapshot, legacy_data, spreadsheet, main_worksheet,
-                             credentials, wms_destinations, dry_run=False, client=None):
-    """Подготовить все диапазоны до первой записи, затем опубликовать один снимок."""
-    logger.info("Остатки: читаем исходные листы, строки MAIN и список O в {!r}", spreadsheet)
-    if client is None:
-        import gspread
-        path = Path(credentials)
-        if not path.is_absolute():
-            path = PROJECT_ROOT / path
-        client = gspread.service_account(filename=str(path))
+def build_db_updates(headers, article_rows, db_data):
+    """Подготовить только известные ячейки БД; отсутствующие записи не трогать."""
+    updates = []
+    matched_rows = set()
+    target_headers = set().union(*(fields.keys() for fields in db_data.values()))
+    for col, header in enumerate(headers, 1):
+        if header == "ФБО" or header not in target_headers:
+            continue
+        label = _column_label(col)
+        start, values = None, []
+
+        def finish():
+            nonlocal start, values
+            if values:
+                updates.append({"range": f"{label}{start}:{label}{start + len(values) - 1}",
+                                "values": values})
+            start, values = None, []
+
+        for row_number, row in enumerate(article_rows, 2):
+            article = str(row[0]) if row else ""
+            fields = db_data.get(article, {})
+            if header not in fields:
+                finish()
+                continue
+            if start is None:
+                start = row_number
+            value = fields[header]
+            values.append(["" if value is None else value])
+            matched_rows.add(row_number)
+        finish()
+    return updates, len(matched_rows)
+
+
+def _prepare_service_plans(*, wms_snapshot, legacy_data, spreadsheet, wms_destinations,
+                           book, headers, wild_rows):
+    """Сервисные расчёты и планы исходных листов без записи."""
     _, _, matrix = wms_snapshot
     _indices(matrix[0], WMS_FIELDS)
-    books = {}
-
-    def book(title):
-        if title not in books:
-            books[title] = client.open(title)
-        return books[title]
-
     main_book = book(spreadsheet)
-    main = main_book.worksheet(main_worksheet)
-    headers = main.row_values(1)
-    wild_col, _ = main_columns(headers)
-    wild_label = _column_label(wild_col + 1)
-    wild_rows = main.get(f"{wild_label}2:{wild_label}", value_render_option="UNFORMATTED_VALUE")
     old = main_book.worksheet("остатки старой версии")
     old_values = old.get("A1:E", value_render_option="UNFORMATTED_VALUE")
     if not old_values or list(old_values[0]) != list(LEGACY_HEADERS):
@@ -211,8 +225,85 @@ def publish_collected_stocks(*, wms_snapshot, legacy_data, spreadsheet, main_wor
             unit_rows, unit_sheet = rows, sheet
             selection = sheet.get("O2:O", value_render_option="UNFORMATTED_VALUE")
     updates, stats = build_main_updates(headers, wild_rows, [matrix[0], *unit_rows], legacy_rows, selection)
-    stats.update(main_ranges=[u["range"] for u in updates], wms_destinations=len(wms_plans),
-                 dry_run=dry_run, updated_rows=sum(len(u["values"]) for u in updates))
+    plans = [(spreadsheet, "остатки старой версии", old_plan)]
+    plans.extend((title, worksheet, plan) for (title, worksheet), plan in zip(destinations, wms_plans))
+    return updates, stats, plans, unit_sheet, selection
+
+
+def publish_collected_stocks(*, wms_snapshot, legacy_data, spreadsheet, main_worksheet,
+                             credentials, wms_destinations, dry_run=False, client=None,
+                             db_data=None):
+    """Подготовить независимые блоки и записать их одним batch_update MAIN."""
+    if client is None:
+        import gspread
+        path = Path(credentials)
+        if not path.is_absolute():
+            path = PROJECT_ROOT / path
+        client = gspread.service_account(filename=str(path))
+    books = {}
+
+    def book(title):
+        if title not in books:
+            books[title] = client.open(title)
+        return books[title]
+
+    main = book(spreadsheet).worksheet(main_worksheet)
+    headers = main.row_values(1)
+    wild_col = _indices(headers, ["wild"])[0]
+    wild_label = _column_label(wild_col + 1)
+    wild_range = f"{wild_label}2:{wild_label}"
+    wild_rows = main.get(wild_range, value_render_option="UNFORMATTED_VALUE")
+    updates, plans = [], []
+    unit_sheet, selection = None, None
+    stats = dict(wms_rows=0, legacy_rows=0, missing_rows=0, blank_rows=0,
+                 db_rows=0, service_updated=False, db_updated=False)
+    article_range, article_rows = None, None
+    if db_data is not None:
+        article_cols = [i for i, h in enumerate(headers) if h.strip().casefold() == "артикул"]
+        if len(article_cols) != 1:
+            raise ValueError("Ожидается одна колонка Артикул: запись MAIN отменена")
+        label = _column_label(article_cols[0] + 1)
+        article_range = f"{label}2:{label}"
+        article_rows = main.get(article_range, value_render_option="FORMATTED_VALUE")
+        try:
+            db_updates, stats["db_rows"] = build_db_updates(headers, article_rows, db_data)
+            stats["db_updated"] = True
+        except Exception:
+            logger.exception("Данные БД не подготовлены; обновляем только сервисные остатки")
+            db_updates, db_data = [], None
+    else:
+        db_updates = []
+    if wms_snapshot is not None and legacy_data is not None:
+        try:
+            updates, service_stats, plans, unit_sheet, selection = _prepare_service_plans(
+                wms_snapshot=wms_snapshot, legacy_data=legacy_data, spreadsheet=spreadsheet,
+                wms_destinations=wms_destinations, book=book, headers=headers, wild_rows=wild_rows)
+            stats.update(service_stats)
+            stats["service_updated"] = True
+        except Exception:
+            if db_data is None:
+                raise
+            logger.exception("Сервисные остатки не подготовлены; обновляем только данные БД")
+    if not stats["service_updated"] and db_data is None:
+        raise RuntimeError("Нет подготовленных блоков остатков для MAIN")
+    if not dry_run and stats["service_updated"]:
+        try:
+            for title, worksheet, plan in plans:
+                logger.info("Записываем {!r} / {!r}: {} строк", title, worksheet, len(plan.rows))
+                plan.publish()
+        except Exception:
+            if db_data is None:
+                raise
+            logger.exception("Ошибка записи сервисных источников; в MAIN обновляем только БД")
+            updates = []
+            stats["service_updated"] = False
+    updates.extend(db_updates)
+    updated_rows = set()
+    for update in updates:
+        start = int("".join(c for c in update["range"].split(":")[0] if c.isdigit()))
+        updated_rows.update(range(start, start + len(update["values"])))
+    stats.update(main_ranges=[u["range"] for u in updates], wms_destinations=max(0, len(plans) - 1),
+                 dry_run=dry_run, updated_rows=len(updated_rows))
     logger.info(
         "MAIN рассчитан: WMS={} строк, старый склад={}, без источника={}, пустой wild={}; диапазонов={}",
         stats["wms_rows"], stats["legacy_rows"], stats["missing_rows"], stats["blank_rows"], len(updates),
@@ -220,15 +311,12 @@ def publish_collected_stocks(*, wms_snapshot, legacy_data, spreadsheet, main_wor
     if dry_run:
         logger.info("Проверка завершена без записи (dry_run)")
         return stats
-    logger.info("Записываем {!r} / 'остатки старой версии': {} строк", spreadsheet, len(old_plan.rows))
-    old_plan.publish()
-    for (title, worksheet), plan in zip(destinations, wms_plans):
-        logger.info("Записываем {!r} / {!r}: {} строк", title, worksheet, len(plan.rows))
-        plan.publish()
     # Пользователь мог переставить строки или изменить переключатель во время выгрузки.
     if (main.row_values(1) != headers
-            or main.get(f"{wild_label}2:{wild_label}", value_render_option="UNFORMATTED_VALUE") != wild_rows
-            or unit_sheet.get("O2:O", value_render_option="UNFORMATTED_VALUE") != selection):
+            or main.get(wild_range, value_render_option="UNFORMATTED_VALUE") != wild_rows
+            or (article_range is not None and main.get(article_range, value_render_option="FORMATTED_VALUE") != article_rows)
+            or (stats["service_updated"] and unit_sheet is not None
+                and unit_sheet.get("O2:O", value_render_option="UNFORMATTED_VALUE") != selection)):
         raise ValueError("Структура MAIN или список O изменились: запись MAIN отменена")
     if updates:
         logger.info("Записываем MAIN: {} строк, {} диапазонов (первые: {})",
@@ -239,7 +327,7 @@ def publish_collected_stocks(*, wms_snapshot, legacy_data, spreadsheet, main_wor
     return stats
 
 
-async def sync_service_stocks(*, wms_service, legacy_collect, **kwargs):
+async def sync_service_stocks(*, wms_service, legacy_collect, db_collect=None, **kwargs):
     logger.info("Остатки: получаем данные WMS и старого склада")
 
     async def collect(label, collector, count):
@@ -247,15 +335,34 @@ async def sync_service_stocks(*, wms_service, legacy_collect, **kwargs):
         try:
             data = await collector()
         except Exception:
-            logger.error("Не удалось получить {}: запись в таблицы не начата", label)
+            logger.exception("Не удалось получить {}: значения этого блока в MAIN будут сохранены", label)
             raise
         logger.info("Получены {}: {} товаров за {:.1f} с", label, count(data), perf_counter() - started)
         return data
 
-    # При любой ошибке получения до записи в таблицы не доходим.
-    wms_snapshot, legacy_data = await asyncio.gather(
+    collectors = [
         collect("WMS", wms_service.collect, lambda data: max(0, len(data[2]) - 1)),
         collect("остатки старого склада", legacy_collect, len),
-    )
+    ]
+    if db_collect is not None:
+        collectors.append(collect("ФБС/регионы из БД", db_collect, len))
+    results = await asyncio.gather(*collectors, return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(result, Exception):
+            raise result
+    if db_collect is None:
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+    service_ok = not any(isinstance(result, BaseException) for result in results[:2])
+    db_ok = db_collect is not None and not isinstance(results[2], BaseException)
+    if not service_ok and not db_ok:
+        raise RuntimeError("Не удалось собрать ни сервисные остатки, ни данные БД")
+    if db_collect is not None and not (service_ok and db_ok):
+        logger.warning("Частичное обновление: сервисные остатки доступны={}, БД доступна={}", service_ok, db_ok)
+    publication_kwargs = dict(kwargs)
+    if db_collect is not None:
+        publication_kwargs["db_data"] = results[2] if db_ok else None
+    wms_snapshot, legacy_data = results[:2] if service_ok else (None, None)
     return await asyncio.to_thread(publish_collected_stocks,
-                                   wms_snapshot=wms_snapshot, legacy_data=legacy_data, **kwargs)
+                                   wms_snapshot=wms_snapshot, legacy_data=legacy_data, **publication_kwargs)

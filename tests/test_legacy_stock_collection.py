@@ -13,6 +13,22 @@ def async_context(value):
 
 
 class LegacyCollectionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_db_collector_excludes_fbo_and_preserves_null_and_zero(self):
+        repo = SimpleNamespace(get_all_data=AsyncMock(return_value=[
+            {'article_id': 971955708, 'quantity_type': 'ФБС', 'quantity': 45},
+            {'article_id': 971955708, 'quantity_type': 'Центральный', 'quantity': None},
+            {'article_id': 971955708, 'quantity_type': 'Южный', 'quantity': 0},
+            {'article_id': 971955708, 'quantity_type': 'ФБО', 'quantity': 1},
+        ]))
+        with (
+            patch.object(gs_service, 'Database1', return_value=async_context(object())),
+            patch.object(gs_service, 'CurrentStocksQuantity', return_value=repo),
+            patch.object(gs_service, 'GoogleSheet') as sheet,
+        ):
+            result = await gs_service.ServiceGoogleSheet.collect_stocks_from_db()
+        self.assertEqual(result, {'971955708': {'ФБС': 45, 'Центральный': '', 'Южный': 0}})
+        sheet.assert_not_called()
+
     async def collect(self, *, bad_http=False, reserve_payload=None):
         reserve = MagicMock()
         reserve.json = AsyncMock(return_value=reserve_payload if reserve_payload is not None else [

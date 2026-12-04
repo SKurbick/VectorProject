@@ -35,7 +35,7 @@ def gs_service_new_good_table_connection(sheet, spreadsheet, creds_json):
 )
 @log_job
 async def sync_service_stocks_to_google_sheet():
-    """Обновить оба источника остатков и четыре числовых поля MAIN."""
+    """Обновить сервисные и ФБС/региональные остатки одной записью MAIN."""
     started = time.perf_counter()
     logger.info("Запуск: актуализация старых/WMS остатков и расчёт MAIN")
     service = WMSStocksGoogleSheetService(
@@ -51,15 +51,18 @@ async def sync_service_stocks_to_google_sheet():
     result = await sync_service_stocks(
         wms_service=service,
         legacy_collect=ServiceGoogleSheet.collect_stock_data,
+        db_collect=ServiceGoogleSheet.collect_stocks_from_db,
         spreadsheet=settings.SPREADSHEET,
         main_worksheet=settings.SHEET,
         credentials=settings.CREEDS_FILE_NAME,
         wms_destinations=destinations,
     )
     logger.info(
-        "Остатки актуализированы за {:.1f} с: MAIN={} строк (WMS={}, старый склад={}), пропущено={}",
+        "Остатки актуализированы за {:.1f} с: MAIN={} строк (WMS={}, старый склад={}), пропущено={}; "
+        "сервисный блок={}, блок БД={}, строк БД={}",
         time.perf_counter() - started, result["updated_rows"], result["wms_rows"],
         result["legacy_rows"], result["missing_rows"] + result["blank_rows"],
+        result["service_updated"], result["db_updated"], result["db_rows"],
     )
     if result["missing_rows"]:
         logger.warning("Не найдены источники для {} строк MAIN: прежние ячейки сохранены", result["missing_rows"])
@@ -125,16 +128,6 @@ async def check_headers():
     gs_service = gs_service_for_schedule_connection()
     await gs_service.check_headers()
     logger.info("Завершение : Смотрим состояние заголовков текущих дней")
-
-
-@scheduler.scheduled_job(IntervalTrigger(minutes=15), coalesce=True)
-@log_job
-async def get_actually_data_by_qty():
-    """Актуализация остатков по регионам в таблице MAIN"""
-    logger.info("Запуск : актуализация остатков по регионам в таблице MAIN")
-    gs_service = gs_service_for_schedule_connection()
-    await gs_service.get_actually_data_by_qty_from_db()
-    logger.info("Завершение : актуализация остатков по регионам в таблице MAIN")
 
 
 def job_error_listener(event):

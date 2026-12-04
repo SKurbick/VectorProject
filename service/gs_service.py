@@ -772,11 +772,18 @@ class ServiceGoogleSheet:
     async def get_actually_data_by_qty_from_db(self):
         """Актуализация состояния по остаткам из бд"""
         logger.info("Обновление данных по состоянию остаткам")
+        data_to_gs_update = await self.collect_stocks_from_db()
+        self.gs_connect.insert_wild_data_correct(data_dict=data_to_gs_update, sheet_header='артикул')
+        logger.info("Успешно")
+
+    @staticmethod
+    async def collect_stocks_from_db():
+        """Получить ФБС/региональные остатки без записи в Google Sheets."""
         data_to_gs_update = {}
         async with Database1() as connection:
             current_stocks_quantity = await CurrentStocksQuantity(connection).get_all_data()
             for stocks_data in current_stocks_quantity:
-                article_id = stocks_data['article_id']
+                article_id = str(stocks_data['article_id'])
                 quantity = '' if stocks_data['quantity'] is None else stocks_data['quantity']
                 quantity_type = stocks_data['quantity_type']
                 if quantity_type == 'ФБО':
@@ -784,12 +791,7 @@ class ServiceGoogleSheet:
                 if article_id not in data_to_gs_update:
                     data_to_gs_update[article_id] = {}
                 data_to_gs_update[article_id].update({quantity_type: quantity})
-        pprint(data_to_gs_update)
-        # await self.gs_connect.update_qty_by_reg(data_to_gs_update)
-
-        data_str_keys = {str(k): v for k, v in data_to_gs_update.items()}
-        self.gs_connect.insert_wild_data_correct(data_dict=data_str_keys, sheet_header='артикул')
-        logger.info("Успешно")
+        return data_to_gs_update
 
     async def get_qty_data_by_account(self, account, data, token, warehouses_info):
         wh_analytics = AnalyticsWarehouseLimits(token=token)
