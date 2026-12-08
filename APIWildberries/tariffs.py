@@ -7,6 +7,7 @@ import aiohttp
 from logger import app_logger as logger
 
 import requests
+from APIWildberries.read_requests import read_request
 
 
 class Tariffs:
@@ -25,14 +26,7 @@ class CommissionTariffs:
         url = self.url.format("commission")
 
         result_commission_data = {}
-        response = requests.get(url, headers=self.headers)
-        if response.status_code != 200:
-            logger.info(response.json())
-        if response.status_code == 429:
-            logger.info("превысил лимит запросов, ограничение запроса в 1 минуту. Сервис упал в сон на 1 минуту")
-            time.sleep(60)
-            response = requests.get(url, headers=self.headers)
-
+        response = read_request(requests.get, url, headers=self.headers)
         for subject_name in subject_names:
             for i in response.json()["report"]:
                 if i["subjectName"] == subject_name:

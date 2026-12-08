@@ -241,7 +241,7 @@ class ServiceGoogleSheet:
         return all_accounts_new_revenue_data
 
     async def add_new_data_from_table(self, lk_articles, edit_column_clean=None, only_edits_data=False,
-                                      check_nm_ids_in_db=True):
+                                      check_nm_ids_in_db=True, stock_chrt_ids=None):
         """Функция была изменена. Теперь она просто выдает данные на добавления в таблицу, а не добавляет таблицу внутри функции"""
 
         nm_ids_photo = {}
@@ -270,7 +270,7 @@ class ServiceGoogleSheet:
                 wb_api_price_and_discount = ListOfGoodsPricesAndDiscounts(token=token)
                 warehouses = WarehouseMarketplaceWB(token=token)
                 barcodes_quantity = LeftoversMarketplace(token=token)
-                card_from_nm_ids_filter = wb_api_content.get_list_of_cards(nm_ids_list=nm_ids_result, limit=100,
+                card_from_nm_ids_filter = await asyncio.to_thread(wb_api_content.get_list_of_cards, nm_ids_list=nm_ids_result, limit=100,
                                                                            only_edits_data=only_edits_data,
                                                                            account=account)
                 goods_nm_ids = await wb_api_price_and_discount.get_log_for_nm_ids_async(filter_nm_ids=nm_ids_result,
@@ -296,22 +296,12 @@ class ServiceGoogleSheet:
                     }
                 subject_names = set()  # итог предметов со всех карточек
                 account_barcodes = []
-                current_tariffs_data = commission_traffics.get_tariffs_box_from_marketplace()
 
                 for i in merge_json_data.values():
                     # собираем и удаляем фото
                     if "wild" in i and i["wild"] != "не найдено":
                         subject_names.add(i["Предмет"])  # собираем множество с предметами
                         account_barcodes.append(i["Баркод"])
-                        # result_log_value = calculate_sum_for_logistic(
-                        #     # на лету считаем "Логистика от склада WB до ПВЗ"
-                        #     for_one_liter=float(current_tariffs_data["boxDeliveryBase"].replace(',', '.')),
-                        #     next_liters=float(current_tariffs_data["boxDeliveryLiter"].replace(',', '.')),
-                        #     height=int(i['Текущая\nВысота (см)']),
-                        #     length=int(i['Текущая\nДлина (см)']),
-                        #     width=int(i['Текущая\nШирина (см)']), )
-                        # # добавляем результат вычислений в итоговые данные
-                        # i["Логистика от склада WB до ПВЗ"] = result_log_value
 
                     if only_edits_data is False:
                         try:
@@ -321,16 +311,27 @@ class ServiceGoogleSheet:
 
                 # собираем остатки со складов продавца
                 barcodes_quantity_result = []
-                for warehouse_id in warehouses.get_account_warehouse():
-                    bqs_result = barcodes_quantity.get_amount_from_warehouses(
-                        warehouse_id=warehouse_id['id'],
-                        barcodes=account_barcodes)
+                for warehouse_id in await asyncio.to_thread(warehouses.get_account_warehouse):
+                    if stock_chrt_ids is not None:
+                        requested = [stock_chrt_ids[nm] for nm in merge_json_data if nm in stock_chrt_ids]
+                        amounts = await asyncio.to_thread(
+                            barcodes_quantity.get_amount_by_chrt_ids, warehouse_id['id'], requested)
+                        bqs_result = [
+                            {"Баркод": card["Баркод"], "остаток": amounts[stock_chrt_ids[nm]]}
+                            for nm, card in merge_json_data.items()
+                            if nm in stock_chrt_ids and stock_chrt_ids[nm] in amounts
+                        ]
+                    else:
+                        bqs_result = await asyncio.to_thread(barcodes_quantity.get_amount_from_warehouses,
+                            warehouse_id=warehouse_id['id'],
+                            barcodes=account_barcodes)
                     barcodes_quantity_result.extend(bqs_result)
 
                 subject_commissions = None
                 try:
                     # получение комиссии WB
-                    subject_commissions = commission_traffics.get_commission_on_subject(subject_names=subject_names)
+                    subject_commissions = await asyncio.to_thread(
+                        commission_traffics.get_commission_on_subject, subject_names=subject_names)
                 except (Exception, requests.exceptions.ConnectionError, requests.exceptions.HTTPError) as e:
                     logger.info(f"[ERROR]  Запрос получения комиссии по предметам завершился ошибкой: {e}")
                 for card in merge_json_data.values():
@@ -899,113 +900,153 @@ class ServiceGoogleSheet:
                 logger.info(qty_data)
         return {"articles_qty_wb": articles_qty_wb, "untracked_warehouses": untracked_warehouses}
 
+    def _verify_replenishment(self, api, account, warehouse_id, stocks, nm_by_chrt):
+        """Сверить отправку FBS с двумя чтениями того же склада без повторной записи.
+
+        Расхождение может быть вызвано заказами или другим отправителем. Неизвестный
+        остаток не заменяется нулём и не считается подтверждением отправки.
+        """
+        pending = {stock["chrtId"]: stock["amount"] for stock in stocks}
+        for attempt in range(1, 3):
+            time.sleep(5)
+            try:
+                amounts = api.get_amount_by_chrt_ids(warehouse_id, list(pending))
+            except Exception:
+                logger.exception(
+                    "Ошибка контрольного чтения WB: account={} warehouse_id={} попытка={}/2; "
+                    "повторной отправки остатков не будет", account, warehouse_id, attempt)
+                continue
+            for chrt_id, expected in list(pending.items()):
+                actual = amounts.get(chrt_id)
+                logger.info(
+                    "Контроль остатков WB: account={} nm_id={} chrtId={} warehouse_id={} "
+                    "отправлено={} прочитано={} совпадает={} попытка={}/2",
+                    account, nm_by_chrt[chrt_id], chrt_id, warehouse_id,
+                    expected, actual, actual == expected, attempt)
+                if actual == expected:
+                    del pending[chrt_id]
+            if not pending:
+                return set()
+        if pending:
+            logger.warning(
+                "Остатки WB не подтверждены контрольным чтением: account={} warehouse_id={} "
+                "chrtIds={}; повторной отправки не будет, обработка продолжается",
+                account, warehouse_id, list(pending))
+        return set(pending)
+
+    def _replenish_account(self, account, edit_data, sopost_data, chrt_ids):
+        """Отправить FBS на все склады кабинета и отдельно проверить фактический остаток.
+
+        Принятые HTTP-запросы возвращаются для чтения и обновления таблицы. Список
+        неподтверждённых включает отказы WB и расхождения контрольного чтения.
+        """
+        token = _get_token_for_batch(account)
+        if not token:
+            raise ValueError(f"Нет токена WB для кабинета {account}")
+        stocks, nm_by_chrt, skipped = [], {}, []
+        for qty, nm_id in zip(edit_data["qty"], edit_data["nm_ids"]):
+            value = sopost_data.get(qty["wild"])
+            if value is None:
+                skipped.append(nm_id)
+                logger.error("Нет количества в Сопост: account={} nm_id={}", account, nm_id)
+                continue
+            amount = str(value).replace("\xa0", "")
+            if not amount.isdigit() or int(amount) == 0:
+                logger.info("Пополнение не задано: account={} nm_id={} value={!r}", account, nm_id, value)
+                continue
+            chrt_id = chrt_ids.get(nm_id)
+            if chrt_id is None:
+                skipped.append(nm_id)
+                logger.error("Не найден chrtId: account={} nm_id={}", account, nm_id)
+                continue
+            stocks.append({"chrtId": chrt_id, "amount": int(amount)})
+            nm_by_chrt[chrt_id] = nm_id
+        if not stocks:
+            return [], skipped
+        warehouses = WarehouseMarketplaceWB(token=token).get_account_warehouse()
+        if not warehouses:
+            raise ValueError(f"Нет складов WB для кабинета {account}")
+        successful = set(nm_by_chrt)
+        unconfirmed = set()
+        api = LeftoversMarketplace(token=token)
+        for warehouse in warehouses:
+            result = api.edit_amount_from_warehouses(
+                warehouse["id"], stocks, account=account, nm_ids_by_chrt_id=nm_by_chrt)
+            successful.intersection_update(stock["chrtId"] for stock in result["successful"])
+            if result["successful"]:
+                unconfirmed.update(self._verify_replenishment(
+                    api, account, warehouse["id"], result["successful"], nm_by_chrt))
+        accepted = [nm_by_chrt[chrt] for chrt in successful]
+        failed = skipped + [nm for chrt, nm in nm_by_chrt.items()
+                            if chrt not in successful or chrt in unconfirmed]
+        logger.info("Пополнение WB: account={} приняты={} не подтверждены={}", account, accepted, failed)
+        return accepted, failed
+
     async def check_quantity_flag(self):
         logger.info("Проверка остатков по лимитам из столбца 'Минимальный остаток'")
-        status = ServiceGoogleSheet.check_status()
-        status_limit_edit = int(status["Добавить если"])
-        status_off_on_service = bool(int(status["ВКЛ - 1 /ВЫКЛ - 0"]))
-        logger.info(status_limit_edit)
-        # если сервис включен
-        if status_off_on_service and status_limit_edit:  # если включены флаги на изменение остатков
-            low_limit_qty_data = self.gs_connect.get_data_quantity_limit()
-            pprint(low_limit_qty_data)
-            sopost_data = GoogleSheetSopostTable().wild_quantity()
-            pprint(sopost_data)
-            nm_ids_for_update_data = {}
-            if len(low_limit_qty_data) > 0:
-                logger.info(f"Есть остатки ниже установленного флага: {low_limit_qty_data}")
-                requested_nm_ids = {
-                    nm_id
-                    for account, edit_data in low_limit_qty_data.items()
-                    if not is_fbs_stocks_disabled(account)
-                    for nm_id in edit_data["nm_ids"]
+        status = await asyncio.to_thread(ServiceGoogleSheet.check_status)
+        if not status:
+            raise RuntimeError("Не удалось прочитать флаги сервиса")
+        if not (int(status["ВКЛ - 1 /ВЫКЛ - 0"]) and int(status["Добавить если"])):
+            logger.info("Автопополнение отключено флагами сервиса")
+            return
+        candidates = await asyncio.to_thread(self.gs_connect.get_data_quantity_limit)
+        active = {}
+        for account, data in candidates.items():
+            if is_fbs_stocks_disabled(account):
+                logger.info("Изменение FBS-остатков для кабинета {} отключено настройкой", account)
+            else:
+                active[account] = data
+        if not active:
+            logger.info("Нет позиций для автопополнения")
+            return
+        sopost = await asyncio.to_thread(lambda: GoogleSheetSopostTable().wild_quantity())
+        requested = {nm for data in active.values() for nm in data["nm_ids"]}
+        async with Database1() as db:
+            rows = await CardData(db=db).get_chrt_ids_by_article_ids(list(requested))
+        chrt_ids = {row["article_id"]: row["chrt_id"] for row in rows}
+        accepted_by_account, errors = {}, []
+        for account, data in active.items():
+            try:
+                accepted, failed = await asyncio.to_thread(
+                    self._replenish_account, account, data, sopost, chrt_ids)
+                if accepted:
+                    accepted_by_account[account] = accepted
+                if failed:
+                    errors.append(f"WB {account}: не подтверждены {failed}")
+            except Exception:
+                logger.exception("Ошибка пополнения WB: account={}", account)
+                errors.append(f"WB {account}: ошибка пополнения")
+
+        # Refresh failures never retry accepted WB writes in this run.
+        for account, nm_ids in accepted_by_account.items():
+            try:
+                payload = await self.add_new_data_from_table(
+                    lk_articles={account: nm_ids}, only_edits_data=True,
+                    check_nm_ids_in_db=False, stock_chrt_ids=chrt_ids)
+                # Preserve the existing writer; incomplete WB reads cannot clear cells.
+                complete = {
+                    nm: payload[nm] for nm in nm_ids
+                    if nm in payload and "ФБС" in payload[nm]
                 }
-                async with Database1() as db:
-                    chrt_id_rows = await CardData(db=db).get_chrt_ids_by_article_ids(
-                        list(requested_nm_ids)
-                    )
-                chrt_ids_by_nm_id = {
-                    row["article_id"]: row["chrt_id"] for row in chrt_id_rows
-                }
-                for account, edit_data in low_limit_qty_data.items():
-                    if is_fbs_stocks_disabled(account):
-                        logger.info(
-                            "Изменение FBS-остатков для кабинета %r отключено настройкой",
-                            account,
-                        )
-                        continue
-                    update_qty_data = []
-                    token = _get_token_for_batch(account)
-                    if not token:
-                        continue
-                    warehouses = WarehouseMarketplaceWB(token=token).get_account_warehouse()
-                    qty_edit = LeftoversMarketplace(token=token)
-
-                    chrt_id_to_nm_id = {}
-                    if len(edit_data["qty"]) > 0:
-                        for qty_data, nm_id in zip(
-                            edit_data["qty"], edit_data["nm_ids"]
-                        ):
-                            add_qty = str(sopost_data[qty_data["wild"]]).replace("\xa0", "")
-                            chrt_id = chrt_ids_by_nm_id.get(nm_id)
-                            if chrt_id is None:
-                                logger.warning(
-                                    "Пропускаем изменение FBS-остатка: не найден chrtId. "
-                                    "account=%r nm_id=%s",
-                                    account,
-                                    nm_id,
-                                )
-                                continue
-                            if add_qty.isdigit() and int(add_qty) != 0:
-                                update_qty_data.append(
-                                    {
-                                        "chrtId": chrt_id,
-                                        "amount": int(add_qty)
-                                    }
-                                )
-                                chrt_id_to_nm_id[chrt_id] = nm_id
-                    print(account)
-                    pprint(update_qty_data)
-                    if len(update_qty_data):
-                        successful_chrt_ids = {
-                            stock["chrtId"] for stock in update_qty_data
-                        }
-                        if not warehouses:
-                            successful_chrt_ids.clear()
-
-                        for warehouse_id in warehouses:
-                            warehouse_result = qty_edit.edit_amount_from_warehouses(
-                                warehouse_id=warehouse_id["id"],
-                                edit_barcodes_list=update_qty_data,
-                            )
-                            successful_chrt_ids.intersection_update(
-                                stock["chrtId"]
-                                for stock in warehouse_result["successful"]
-                                if stock.get("chrtId") is not None
-                            )
-
-                        successful_nm_ids = [
-                            chrt_id_to_nm_id[chrt_id]
-                            for chrt_id in successful_chrt_ids
-                        ]
-                        if successful_nm_ids:
-                            if account not in nm_ids_for_update_data:
-                                nm_ids_for_update_data[account] = []
-                            logger.info("nm_ids_for_update_data")
-                            logger.info(nm_ids_for_update_data)
-                            nm_ids_for_update_data[account].extend(successful_nm_ids)
-            if len(nm_ids_for_update_data) > 0:
-                logger.info(nm_ids_for_update_data)
-                nm_ids_data_json = await self.add_new_data_from_table(lk_articles=nm_ids_for_update_data,
-                                                                      only_edits_data=True,
-                                                                      check_nm_ids_in_db=False)
-                # if len(low_limit_qty_data["edit_min_qty"]) > 0:
-                #     logger.info(low_limit_qty_data["edit_min_qty"])
-                #     nm_ids_data_json = merge_dicts(nm_ids_data_json, low_limit_qty_data["edit_min_qty"])
-
-                self.gs_connect.update_rows(data_json=nm_ids_data_json,
-                                            edit_column_clean={"qty": False, "price_discount": False,
-                                                               "dimensions": False})
+                if complete:
+                    written = await asyncio.to_thread(
+                        self.gs_connect.update_rows, data_json=complete,
+                        edit_column_clean={"qty": False, "price_discount": False, "dimensions": False})
+                    if written is False:
+                        raise RuntimeError("Запись таблицы не выполнена")
+                missing = sorted(set(nm_ids) - set(complete))
+                if missing:
+                    raise RuntimeError(f"Не получены остатки WB для {missing}")
+                logger.info("Таблица обновлена после пополнения: account={} nm_ids={}", account, nm_ids)
+            except Exception:
+                logger.exception(
+                    "WB уже принял остатки, обновление таблицы не завершено: account={} nm_ids={}",
+                    account, nm_ids)
+                errors.append(f"Таблица {account}: WB принял {nm_ids}, обновление не завершено")
+        logger.info("Итог автопополнения: WB принял {}; ошибки={}", accepted_by_account, errors)
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
     async def add_orders_data_in_table(self):
         from utils import get_order_data_from_database

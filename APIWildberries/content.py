@@ -10,6 +10,7 @@ from utils import process_string, process_local_vendor_code
 import requests
 
 from logger import app_logger as logger
+from APIWildberries.read_requests import read_request
 
 
 class Content:
@@ -49,21 +50,7 @@ class ListOfCardsContent:
         count = 0
         while True:
             count += 1
-            try:
-                for i in range(5):
-                    response = requests.post(url, headers=self.headers, json=json_obj)
-                    if response.status_code >= 400:
-                        logger.info(f"[ERROR] {account}  {response.status_code} попытка {i}")
-                        logger.info("ожидание 1 минута")
-                        if i == 4:
-                            return card_result_for_match
-                        time.sleep(60)
-                    else:
-                        break
-            except Exception as e:
-                time.sleep(60)
-                logger.info(e)
-                continue
+            response = read_request(requests.post, url, headers=self.headers, json=json_obj)
             request_wb = response.json()
             for card in request_wb["cards"]:
                 if eng_json_data is False:

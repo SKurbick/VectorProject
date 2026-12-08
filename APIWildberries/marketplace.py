@@ -2,6 +2,7 @@ import time
 
 import requests
 from logger import app_logger as logger
+from APIWildberries.read_requests import read_request
 
 
 class Wildberries:
@@ -69,7 +70,7 @@ class LeftoversMarketplace:
             json_data = {
                 "skus": barcodes_part
             }
-            response = requests.post(url=url, headers=self.headers, json=json_data)
+            response = read_request(requests.post, url, headers=self.headers, json=json_data)
 
             stocks = response.json()["stocks"]
             if len(stocks) > 0:
@@ -81,6 +82,30 @@ class LeftoversMarketplace:
                         }
                     )
         return barcodes_quantity
+
+    def get_amount_by_chrt_ids(self, warehouse_id, chrt_ids, step=1000):
+        """Прочитать фактические FBS-остатки для контроля отправки на тот же склад.
+
+        Отсутствие размера в ответе не заменяется нулём: такой остаток неизвестен.
+        Некорректный ответ прерывает проверку, чтобы не подтверждать запись ложно.
+        """
+        amounts = {}
+        for start in range(0, len(chrt_ids), step):
+            requested = chrt_ids[start:start + step]
+            response = read_request(
+                requests.post, self.url.format(warehouse_id), headers=self.headers,
+                json={"chrtIds": requested})
+            stocks = response.json().get("stocks")
+            if not isinstance(stocks, list):
+                raise ValueError("WB вернул некорректный список остатков")
+            for stock in stocks:
+                chrt_id = stock.get("chrtId") if isinstance(stock, dict) else None
+                amount = stock.get("amount") if isinstance(stock, dict) else None
+                if (type(chrt_id) is not int or chrt_id not in requested
+                        or type(amount) is not int or amount < 0 or chrt_id in amounts):
+                    raise ValueError("WB вернул некорректную позицию остатков")
+                amounts[chrt_id] = amount
+        return amounts
 
     @staticmethod
     def _get_not_found_chrt_ids(response_data):
@@ -102,8 +127,13 @@ class LeftoversMarketplace:
 
         return not_found_chrt_ids
 
-    def edit_amount_from_warehouses(self, warehouse_id, edit_barcodes_list, step=1000):
-        """Возвращает позиции, успешно отправленные и отклонённые на этом складе."""
+    def edit_amount_from_warehouses(self, warehouse_id, edit_barcodes_list, step=1000,
+                                    *, account=None, nm_ids_by_chrt_id=None):
+        """Отправить FBS-остатки; successful означает принятие HTTP-запроса.
+
+        Ответ 204 относится ко всей пачке на одном складе. Подтверждение фактических
+        остатков выполняется отдельно чтением, а не выводится из HTTP-статуса.
+        """
         url = self.url.format(f"{warehouse_id}")
         result = {"successful": [], "failed": []}
         batches_to_process = [
@@ -113,7 +143,8 @@ class LeftoversMarketplace:
 
         while batches_to_process:
             barcodes_part = batches_to_process.pop(0)
-            logger.info(barcodes_part)
+            logger.info("Отправка остатков WB: account={} warehouse_id={} stocks={}",
+                        account, warehouse_id, barcodes_part)
             json_data = {"stocks": barcodes_part}
             response = None
 
@@ -146,8 +177,12 @@ class LeftoversMarketplace:
                 result["failed"].extend(barcodes_part)
                 continue
 
-            if response.status_code <= 399:
-                logger.info(f"Запрос на изменение остатков. Код: {response.status_code}")
+            if response.status_code == 204:
+                for stock in barcodes_part:
+                    logger.info(
+                        "WB принял запрос: account={} nm_id={} chrtId={} warehouse_id={} amount={} HTTP=204",
+                        account, (nm_ids_by_chrt_id or {}).get(stock["chrtId"]),
+                        stock["chrtId"], warehouse_id, stock["amount"])
                 result["successful"].extend(barcodes_part)
                 continue
 
@@ -203,16 +238,10 @@ class WarehouseMarketplaceWB:
         self.url = "https://marketplace-api.wildberries.ru/api/v3/warehouses"
 
     def get_account_warehouse(self, ):
-        response = requests.get(url=self.url, headers=self.headers)
-        if response.status_code > 400:
-            try:
-                for _ in range(10):
-                    response = requests.get(url=self.url, headers=self.headers)
-                    if response.status_code < 400:
-                        time.sleep(60)
-                        break
-
-            except Exception as e:
-                logger.exception(e)
-
-        return response.json()
+        response = read_request(requests.get, self.url, headers=self.headers)
+        warehouses = response.json()
+        if not isinstance(warehouses, list) or any(
+            not isinstance(item, dict) or "id" not in item for item in warehouses
+        ):
+            raise ValueError("WB вернул некорректный список складов")
+        return warehouses
